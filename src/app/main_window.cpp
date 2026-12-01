@@ -24,7 +24,9 @@
 #include <qmainwindow.h>
 #include <qmessagebox.h>
 #include <qpushbutton.h>
+#include <qtemporarydir.h>
 #include <string>
+#include <system_error>
 #include <qclipboard>
 #include <qdesktopservices>
 #include <qdragenterevent>
@@ -441,33 +443,8 @@ void MainWindow::startMergeFileBtnClicked() {
         return;
     }
 
-    // 获取文件头信息
-    std::string   header = "";
-    zel::fs::File file(files->at(0).path());
-    if (!file.readLine(header)) {
-        QMessageBox::critical(this, "错误", "无法读取文件：" + QString::fromUtf8(files->at(0).path().c_str()));
-        return;
-    }
-
+    std::string header;
     for (size_t i = 0; i < files->size(); i += static_cast<size_t>(file_count)) {
-        std::string content = header + "\r\n";
-        for (size_t j = 0; j < static_cast<size_t>(file_count); j++) {
-            std::string   line = "";
-            zel::fs::File file(files->at(i + j).path());
-            if (!file.readLine(line)) {
-                QMessageBox::critical(this, "错误", "无法读取文件：" + QString::fromUtf8(files->at(i + j).path().c_str()));
-                return;
-            }
-            if (header != line) {
-                QMessageBox::critical(this, "错误", "文件有误，文件头信息不一致!");
-                return;
-            }
-
-            while (file.readLine(line)) {
-                content += line + "\r\n";
-            }
-        }
-
         auto last_file_name = files->at(i + static_cast<size_t>(file_count) - 1).name();
         auto pos            = last_file_name.find('_');
         if (pos == std::string::npos) {
@@ -475,10 +452,66 @@ void MainWindow::startMergeFileBtnClicked() {
             return;
         }
 
-        auto          filename = dest_dir_path + "/" + files->at(i).prefix() + last_file_name.substr(pos);
-        zel::fs::File file(filename);
-        if (!file.write(content)) {
-            QMessageBox::critical(this, "错误", "无法写入文件：" + QString::fromUtf8(filename.c_str()));
+        auto filename    = dest_dir_path + "/" + files->at(i).prefix() + last_file_name.substr(pos);
+        auto write_error = "无法写入文件：" + QString::fromUtf8(filename.c_str());
+
+        // 在目标目录下写临时文件，写入成功后再替换目标文件。
+        QTemporaryDir staging(QString::fromUtf8(dest_dir_path.c_str()) + "/.merge-XXXXXX");
+        if (!staging.isValid()) {
+            QMessageBox::critical(this, "错误", write_error);
+            return;
+        }
+
+        zel::fs::File output_file(staging.filePath("output").toStdString());
+        auto          output = output_file.openWrite();
+        if (!output.is_open()) {
+            QMessageBox::critical(this, "错误", write_error);
+            return;
+        }
+
+        for (size_t j = 0; j < static_cast<size_t>(file_count); j++) {
+            auto       &source     = files->at(i + j);
+            auto        read_error = "无法读取文件：" + QString::fromUtf8(source.path().c_str());
+            std::string line;
+            bool        eof;
+            if (!source.readLine(line, eof)) {
+                QMessageBox::critical(this, "错误", read_error);
+                return;
+            }
+            if (i == 0 && j == 0) {
+                header = line;
+            }
+            if (header != line) {
+                QMessageBox::critical(this, "错误", "文件有误，文件头信息不一致!");
+                return;
+            }
+            if (j == 0 && !(output << header << "\r\n")) {
+                QMessageBox::critical(this, "错误", write_error);
+                return;
+            }
+
+            while (source.readLine(line, eof)) {
+                if (!(output << line << "\r\n")) {
+                    QMessageBox::critical(this, "错误", write_error);
+                    return;
+                }
+            }
+            if (!eof) {
+                QMessageBox::critical(this, "错误", read_error);
+                return;
+            }
+        }
+
+        output.close();
+        if (!output) {
+            QMessageBox::critical(this, "错误", write_error);
+            return;
+        }
+
+        try {
+            output_file.move(filename);
+        } catch (const std::system_error &) {
+            QMessageBox::critical(this, "错误", write_error);
             return;
         }
     }
@@ -725,7 +758,7 @@ void MainWindow::runScriptSuccess(const QString &script_name, const QString &res
 
 void MainWindow::init_window() {
     // 设置窗口标题
-    setWindowTitle("智能卡生产预处理软件 v3.5.5");
+    setWindowTitle("智能卡生产预处理软件 v3.5.6");
 
     ui_->add_dir_widget->setAcceptDrops(false);
     setAcceptDrops(true);
@@ -811,6 +844,8 @@ void MainWindow::init_ui() {
     // 脚本运行器
     ui_->card_protocol_combo_box->addItem("ISO7816 (电信)");
     ui_->card_protocol_combo_box->addItem("GP (金融)");
+
+    ui_->merge_file_count_spin_box->setRange(1, 999999);
 
     set_button_icon(ui_->run_btn, ":/image/play.svg");
 
